@@ -117,17 +117,45 @@ final class NotchLyricsService: ObservableObject {
     }
 
     private func load(_ track: NotchMusicIdentity) {
-        guard let url = NotchLyricsSupport.lookupURL(for: track) else { state = .unavailable; return }
+        let lookups = NotchLyricsSupport.lookups(for: track)
+        guard !lookups.isEmpty else { state = .unavailable; return }
         state = .loading
-        let requested = generation
-        session = NotchLyricsDownload.load(url) { [weak self] data, failed in
-            let lyrics = data.flatMap { NotchLyricsSupport.decode($0, for: track) }
+        load(track, lookups: lookups[...], generation: generation, retried: false, transient: false)
+    }
+
+    /// Walks the lookups in order until one names the recording. A busy or
+    /// unreachable service (LRCLIB answers 503 when its own upstream lookup
+    /// fails) is asked once more before the next lookup; if nothing matched and
+    /// any step was transient, the song is left retryable rather than missing.
+    private func load(_ track: NotchMusicIdentity, lookups: ArraySlice<NotchLyricsLookup>,
+                      generation requested: UUID, retried: Bool, transient: Bool) {
+        guard let lookup = lookups.first else {
+            session = nil
+            guard memory.replace(nil, for: track) else { return }
+            state = transient ? .failed : .unavailable
+            return
+        }
+        session = NotchLyricsDownload.load(lookup.url, maximumBytes: lookup.maximumBytes) { [weak self] outcome in
+            var lyrics: NotchLyrics?
+            if case .data(let data) = outcome { lyrics = lookup.decode(data, for: track) }
             DispatchQueue.main.async {
                 guard let self, self.visible, self.generation == requested, self.track == track,
                       NotchLyricsSupport.onlineEnabled() else { return }
-                self.session = nil
-                guard self.memory.replace(lyrics, for: track) else { return }
-                self.state = lyrics != nil ? .ready : failed ? .failed : .unavailable
+                if let lyrics {
+                    self.session = nil
+                    guard self.memory.replace(lyrics, for: track) else { return }
+                    self.state = .ready
+                } else if outcome == .transient, !retried {
+                    self.session = nil
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [weak self] in
+                        guard let self, self.visible, self.generation == requested, self.track == track,
+                              NotchLyricsSupport.onlineEnabled() else { return }
+                        self.load(track, lookups: lookups, generation: requested, retried: true, transient: transient)
+                    }
+                } else {
+                    self.load(track, lookups: lookups.dropFirst(), generation: requested, retried: false,
+                              transient: transient || outcome == .transient)
+                }
             }
         }
     }
@@ -207,13 +235,19 @@ final class NotchLyricsService: ObservableObject {
 /// A single ephemeral request, bounded while bytes arrive. Redirects are refused
 /// so track metadata can only reach the host disclosed by the opt-in control.
 private final class NotchLyricsDownload: NSObject, URLSessionDataDelegate {
+    typealias Outcome = NotchLyricsLookup.Outcome
+
     private var data = Data()
     private var accepted = false
-    private var missing = false
-    private let completion: (Data?, Bool) -> Void
-    private init(completion: @escaping (Data?, Bool) -> Void) { self.completion = completion }
+    private var status: Int?
+    private let maximumBytes: Int
+    private let completion: (Outcome) -> Void
+    private init(maximumBytes: Int, completion: @escaping (Outcome) -> Void) {
+        self.maximumBytes = maximumBytes
+        self.completion = completion
+    }
 
-    static func load(_ url: URL, completion: @escaping (Data?, Bool) -> Void) -> URLSession {
+    static func load(_ url: URL, maximumBytes: Int, completion: @escaping (Outcome) -> Void) -> URLSession {
         let configuration = URLSessionConfiguration.ephemeral
         configuration.timeoutIntervalForRequest = 10
         configuration.timeoutIntervalForResource = 15
@@ -222,7 +256,7 @@ private final class NotchLyricsDownload: NSObject, URLSessionDataDelegate {
         configuration.httpCookieStorage = nil
         configuration.httpShouldSetCookies = false
         configuration.httpAdditionalHeaders = ["User-Agent": "Vorssaint", "Accept": "application/json"]
-        let delegate = NotchLyricsDownload(completion: completion)
+        let delegate = NotchLyricsDownload(maximumBytes: maximumBytes, completion: completion)
         let session = URLSession(configuration: configuration, delegate: delegate, delegateQueue: nil)
         session.dataTask(with: url).resume()
         session.finishTasksAndInvalidate()
@@ -231,14 +265,13 @@ private final class NotchLyricsDownload: NSObject, URLSessionDataDelegate {
 
     func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive response: URLResponse,
                     completionHandler: @escaping (URLSession.ResponseDisposition) -> Void) {
-        let status = (response as? HTTPURLResponse)?.statusCode
-        missing = status == 404
-        accepted = status == 200 && response.expectedContentLength <= NotchLyricsSupport.maximumBytes
+        status = (response as? HTTPURLResponse)?.statusCode
+        accepted = status == 200 && response.expectedContentLength <= Int64(maximumBytes)
         completionHandler(accepted ? .allow : .cancel)
     }
 
     func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive chunk: Data) {
-        guard accepted, chunk.count <= NotchLyricsSupport.maximumBytes - data.count else {
+        guard accepted, chunk.count <= maximumBytes - data.count else {
             accepted = false
             dataTask.cancel()
             return
@@ -252,6 +285,6 @@ private final class NotchLyricsDownload: NSObject, URLSessionDataDelegate {
     }
 
     func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
-        completion(error == nil && accepted ? data : nil, !missing && (error != nil || !accepted))
+        completion(Outcome(status: status, accepted: accepted, failed: error != nil, data: data))
     }
 }

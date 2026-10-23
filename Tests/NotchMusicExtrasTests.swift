@@ -53,8 +53,131 @@ enum NotchMusicExtrasTests {
                "resuming or seeking back schedules the next verse from the new playback position")
     }
 
+    private static func identity(title: String, artist: String, album: String?, duration: Double) -> NotchMusicIdentity {
+        NotchMusicIdentity(NotchPlayback(
+            track: RadialNowPlayingSnapshot(title: title, artist: artist, album: album,
+                                            artworkData: nil, appBundleIdentifier: nil, appPID: nil),
+            isPlaying: true, elapsed: 0, duration: duration, rate: 1,
+            sampledAt: Date(timeIntervalSinceReferenceDate: 0), canSeek: false))
+    }
+
+    /// Players and LRCLIB disagree on edition tags, joint artists and releases;
+    /// these are the shapes seen from Spotify and Apple Music in practice.
+    private static func lyricLookupContracts(_ suite: TestSuite) {
+        typealias Support = NotchLyricsSupport
+        suite.expect(Support.editionless("Come Together - Remastered 2009") == "Come Together"
+               && Support.editionless("Help! - 2015 Remaster") == "Help!"
+               && Support.editionless("Young Manhood and Other Donatable Organs [Explicit]")
+                    == "Young Manhood and Other Donatable Organs"
+               && Support.editionless("After Hours (Deluxe)") == "After Hours"
+               && Support.editionless("Abbey Road (Super Deluxe Edition) [Remastered]") == "Abbey Road"
+               && Support.editionless("Stay (with Justin Bieber)") == "Stay"
+               && Support.editionless("Song (feat. Someone)") == "Song",
+               "store edition and credit tags are dropped from titles and albums")
+        suite.expect(Support.editionless("Song (Live)") == "Song (Live)"
+               && Support.editionless("Song (Acoustic)") == "Song (Acoustic)"
+               && Support.editionless("Song (Live with Orchestra)") == "Song (Live with Orchestra)"
+               && Support.editionless("Song - Live at Wembley") == "Song - Live at Wembley"
+               && Support.editionless("Monologue") == "Monologue"
+               && Support.editionless("(Remastered)") == "(Remastered)",
+               "version names stay, words are matched whole, and a title is never emptied")
+        suite.expect(Support.leadArtist("Queen, David Bowie") == "Queen"
+               && Support.leadArtist("Queen & David Bowie") == "Queen"
+               && Support.leadArtist("The Kid LAROI feat. Justin Bieber") == "The Kid LAROI"
+               && Support.leadArtist("Zach Bryan") == "Zach Bryan",
+               "a joint artist credit reduces to its lead artist")
+
+        // The track that started this: Spotify omits LRCLIB's "[Explicit]".
+        let spotify = identity(title: "Lodi When", artist: "Zach Bryan",
+                               album: "Young Manhood and Other Donatable Organs", duration: 237)
+        let plan = Support.lookups(for: spotify)
+        func items(_ index: Int) -> [String: String] {
+            Dictionary(uniqueKeysWithValues: (URLComponents(url: plan[index].url, resolvingAgainstBaseURL: false)?
+                .queryItems ?? []).map { ($0.name, $0.value ?? "") })
+        }
+        suite.expect(plan.map(\.kind) == [.get, .get, .search]
+               && plan.allSatisfy { $0.url.host == "lrclib.net" && $0.url.scheme == "https" }
+               && items(0)["album_name"] == "Young Manhood and Other Donatable Organs"
+               && items(1)["album_name"] == nil && items(1)["duration"] == "237.0"
+               && plan[2].url.path == "/api/search" && items(2)["duration"] == nil,
+               "an exact lookup is followed by one without the album, then a search")
+        let joint = Support.lookups(for: identity(title: "Under Pressure - Remastered 2011",
+                                                  artist: "Queen, David Bowie", album: nil, duration: 248))
+        suite.expect(joint.count == 3
+               && URLComponents(url: joint[1].url, resolvingAgainstBaseURL: false)?.queryItems?
+                    .first(where: { $0.name == "artist_name" })?.value == "Queen"
+               && URLComponents(url: joint[1].url, resolvingAgainstBaseURL: false)?.queryItems?
+                    .first(where: { $0.name == "track_name" })?.value == "Under Pressure",
+               "the fallback lookups send the cleaned title and the lead artist")
+        let plain = Support.lookups(for: identity(title: "Nangs", artist: "Tame Impala", album: nil, duration: 107))
+        suite.expect(plain.map(\.kind) == [.get, .search],
+               "a fallback identical to the exact lookup is not sent twice")
+        suite.expect(Support.lookups(for: identity(title: "", artist: "A", album: nil, duration: 100)).isEmpty,
+               "nothing is sent for a track the exact lookup would refuse")
+
+        let record: [String: Any] = ["trackName": "Lodi When", "artistName": "Zach Bryan",
+                                     "albumName": "Young Manhood and Other Donatable Organs [Explicit]",
+                                     "duration": 237.0, "instrumental": false, "plainLyrics": "line",
+                                     "syncedLyrics": "[00:01.00]line"]
+        func get(_ object: [String: Any], _ track: NotchMusicIdentity = spotify) -> NotchLyrics? {
+            (try? JSONSerialization.data(withJSONObject: object)).flatMap { Support.decode($0, for: track) }
+        }
+        suite.expect(get(record)?.lines.count == 1, "an explicit-tagged release matches the player's untagged album")
+        var other = record
+        other["trackName"] = "LODI WHEN"
+        other["artistName"] = "Zach Bryan & Someone"
+        suite.expect(get(other) != nil, "case and joint artist credits do not block a match")
+        other["artistName"] = "Someone Else"
+        suite.expect(get(other) == nil, "a different artist never matches")
+        other = record
+        other["duration"] = 240.0
+        suite.expect(get(other) == nil, "a recording more than two seconds apart never matches")
+        let remaster = identity(title: "Come Together - Remastered 2009", artist: "The Beatles",
+                                album: "Abbey Road (Remastered)", duration: 260)
+        suite.expect(get(["trackName": "Come Together", "artistName": "The Beatles", "albumName": "Abbey Road",
+                          "duration": 259.0, "syncedLyrics": "[00:01]Here come old flat-top"], remaster) != nil,
+               "a remaster tag on either side does not block a match")
+
+        func search(_ objects: [[String: Any]]) -> NotchLyrics? {
+            (try? JSONSerialization.data(withJSONObject: objects)).flatMap { Support.decodeSearch($0, for: spotify) }
+        }
+        var unsynced = record
+        unsynced["syncedLyrics"] = NSNull()
+        unsynced["plainLyrics"] = "plain only"
+        var live = record
+        live["trackName"] = "Lodi When (Live)"
+        var compilation = record
+        compilation["albumName"] = "Best Of"
+        compilation["syncedLyrics"] = "[00:01.00]compilation"
+        var album = record
+        album["syncedLyrics"] = "[00:01.00]album"
+        suite.expect(search([live, unsynced, compilation, album])?.lines.first?.text == "album",
+               "a search prefers timed lyrics, then the player's release, and skips other versions")
+        suite.expect(search([live, unsynced])?.plain == "plain only" && search([live, unsynced])?.lines.isEmpty == true,
+               "plain lyrics are kept when no timed record names the recording")
+        suite.expect(search([live]) == nil && search([]) == nil, "a search with no matching recording finds nothing")
+        suite.expect(Support.decodeSearch(Data("{}".utf8), for: spotify) == nil
+               && Support.decodeSearch(Data(count: Support.maximumSearchBytes + 1), for: spotify) == nil,
+               "a malformed or oversized search reply is refused")
+
+        typealias Outcome = NotchLyricsLookup.Outcome
+        let body = Data("{}".utf8)
+        suite.expect(Outcome(status: 200, accepted: true, failed: false, data: body) == .data(body)
+               && Outcome(status: 404, accepted: false, failed: true, data: Data()) == .missing
+               && Outcome(status: 400, accepted: false, failed: true, data: Data()) == .missing
+               && Outcome(status: 200, accepted: false, failed: true, data: Data()) == .missing,
+               "a missing record or an oversized reply is final")
+        suite.expect(Outcome(status: 503, accepted: false, failed: true, data: Data()) == .transient
+               && Outcome(status: 502, accepted: false, failed: true, data: Data()) == .transient
+               && Outcome(status: 429, accepted: false, failed: true, data: Data()) == .transient
+               && Outcome(status: nil, accepted: false, failed: true, data: Data()) == .transient
+               && Outcome(status: 200, accepted: true, failed: true, data: body) == .transient,
+               "a busy service, rate limit, timeout or dropped reply is asked again")
+    }
+
     static func run(_ suite: TestSuite) {
         lyricScheduleContracts(suite)
+        lyricLookupContracts(suite)
         NotchMusicHardeningTests.run(suite)
         let track = RadialNowPlayingSnapshot(title: "A & B + C", artist: "Artist / Example", album: "Studio Recording",
                                             artworkData: nil, appBundleIdentifier: "org.example.player", appPID: 42)
@@ -110,8 +233,9 @@ enum NotchMusicExtrasTests {
         reply["duration"] = 183.0
         suite.expect(decode() == nil, "a different recording length is not treated as the same synchronized lyric")
         reply["duration"] = 180.0
-        reply["albumName"] = "Concert Recording"
-        suite.expect(decode() == nil, "a matching title and artist never substitute a different album or live recording")
+        reply["albumName"] = "Greatest Hits"
+        suite.expect(decode()?.lines.count == 1,
+               "the same title, artist and length on another release (a single or compilation) shares its lyrics")
         reply["albumName"] = identity.album
         let release = RadialNowPlayingSnapshot(title: track.title, artist: track.artist, album: "Studio Recording - EP",
                                                artworkData: nil, appBundleIdentifier: nil, appPID: nil)
@@ -165,14 +289,8 @@ enum NotchMusicExtrasTests {
         noAlbumReply["trackName"] = "Evening Signal (Live)"
         suite.expect(decodeNoAlbum() == nil,
                "a recording the player reports without an album is still matched on its title")
-        var named = noAlbumReply
-        named["trackName"] = identity.title
-        named["artistName"] = identity.artist
-        named["albumName"] = "Concert Recording"
-        named["duration"] = 180.0
-        suite.expect((try? JSONSerialization.data(withJSONObject: named))
-               .flatMap { NotchLyricsSupport.decode($0, for: identity) } == nil,
-               "an album the player does report still has to name the same release")
+        noAlbumReply["trackName"] = "Evening Signal - Live at Home"
+        suite.expect(decodeNoAlbum() == nil, "a live version named after a dash is not the studio recording")
 
         let request = UUID()
         var queue: [String: Any] = ["queueRequest": request.uuidString, "queueAvailable": true,
