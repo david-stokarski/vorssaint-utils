@@ -13,6 +13,7 @@ import SwiftUI
 struct NotchMixerView: View {
     let size: CGSize
     @ObservedObject private var mixer = AppVolumeMixer.shared
+    @ObservedObject private var monitor = AudioMonitorService.shared
     @ObservedObject private var l10n = L10n.shared
     @AppStorage(DefaultsKey.mixerAppArrangement) private var arrangementValue = ""
     @AppStorage(DefaultsKey.mixerHideInactiveApps) private var hideInactiveApps = false
@@ -56,18 +57,32 @@ struct NotchMixerView: View {
                         .frame(width: Self.masterWidth)
                     Rectangle().fill(.white.opacity(0.12)).frame(width: 1)
                         .accessibilityHidden(true)
+                    if showsMonitorFader {
+                        NotchMonitorFader(height: faderHeight, editingVolumeID: $editingVolumeID)
+                            .frame(width: Self.masterWidth)
+                    }
                     desk.frame(maxWidth: .infinity, maxHeight: .infinity)
                 }
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
-        .onAppear { mixer.refreshApps() }
+        .onAppear {
+            mixer.refreshApps()
+            if !preview { monitor.start() }
+        }
         // Escape closes the options before the island.
         .onChange(of: showingOptions) { _, showing in
             guard !preview else { return }
             NotchService.shared.setPageLayer(.mixer, close: showing ? closeOptions : nil)
         }
         .onDisappear { if !preview { NotchService.shared.setPageLayer(.mixer, close: nil) } }
+    }
+
+    /// Input monitoring gets its own column beside the output once the
+    /// chosen device can monitor at all; the routing itself is set up in the
+    /// panel's Channels & monitoring list.
+    private var showsMonitorFader: Bool {
+        AppVolumeMixer.isSupported && monitor.selectedDevice?.canMonitor == true
     }
 
     private func toggleOptions() {
@@ -92,7 +107,8 @@ struct NotchMixerView: View {
             let apps = apps
             let ids = apps.compactMap(\.persistenceID)
             NotchRail(items: apps, rows: 1, itemWidth: Self.columnWidth,
-                      width: size.width - Self.masterWidth - 21) { app in
+                      width: size.width - Self.masterWidth - 21
+                          - (showsMonitorFader ? Self.masterWidth + 10 : 0)) { app in
                 NotchAppFader(app: app, height: faderHeight, editingVolumeID: $editingVolumeID,
                               isPinned: arrangement.isPinned(app.persistenceID),
                               togglePin: { updateArrangement { $0.togglePin(app.persistenceID ?? "") } },
@@ -229,6 +245,62 @@ private struct NotchMasterFader: View {
                     .multilineTextAlignment(.center)
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
+        }
+        .frame(maxWidth: .infinity)
+        .frame(height: height, alignment: .top)
+    }
+}
+
+/// Input monitoring as a fader: the ear turns it on and off, the track sets
+/// how loud the monitored inputs play, in the same column shape as the output.
+private struct NotchMonitorFader: View {
+    let height: CGFloat
+    @Binding var editingVolumeID: String?
+    @ObservedObject private var monitor = AudioMonitorService.shared
+    @ObservedObject private var l10n = L10n.shared
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    private var s: AudioMonitorStrings { FeatureStrings.audioMonitor(l10n.language) }
+    private var on: Bool { monitor.isMonitoring }
+    private var blocked: Bool { monitor.microphoneDenied || monitor.lastError != nil }
+
+    private var help: String {
+        if monitor.microphoneDenied { return s.microphoneDenied }
+        if let error = monitor.lastError { return String(format: s.errorFormat, error) }
+        var lines = [s.monitor]
+        if let name = monitor.selectedDevice?.name { lines.append(name) }
+        if monitor.routes.isEmpty { lines.append(s.islandHint) }
+        return lines.joined(separator: "\n")
+    }
+
+    var body: some View {
+        VStack(spacing: 6) {
+            Button {
+                monitor.setMonitoring(!on)
+            } label: {
+                Image(systemName: blocked ? "ear.trianglebadge.exclamationmark" : (on ? "ear.fill" : "ear"))
+                    .font(.system(size: 15, weight: .medium))
+                    .foregroundStyle(blocked ? Color.orange : (on ? Color.white : Color.white.opacity(0.45)))
+                    .contentTransition(.symbolEffect(.replace))
+                    .animation(reduceMotion ? nil : .smooth(duration: 0.24), value: on)
+                    .frame(width: 32, height: 32)
+                    .contentShape(Circle())
+            }
+            .buttonStyle(NotchButtonStyle(cornerRadius: 14))
+            .help(help)
+            .accessibilityLabel(s.monitor)
+            .accessibilityValue(on ? "1" : "0")
+            .accessibilityAddTraits(on ? .isSelected : [])
+
+            NotchLevelSlider(value: Binding(get: { monitor.gain }, set: { monitor.setGain($0) }),
+                             label: s.level, vertical: true, trackThickness: 28)
+                .frame(width: 40, height: NotchMixerFaderLayout.trackHeight(in: height))
+                .opacity(on ? 1 : 0.45)
+            NotchEditablePercent(percent: Int((monitor.gain * 100).rounded()), maximum: 100,
+                                 editorID: "notch-monitor-fader", editingID: $editingVolumeID,
+                                 label: s.level, height: 28) {
+                monitor.setGain($0)
+            }
+            .opacity(on ? 1 : 0.45)
         }
         .frame(maxWidth: .infinity)
         .frame(height: height, alignment: .top)
