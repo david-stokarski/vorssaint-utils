@@ -290,6 +290,7 @@ if (( TEST )); then
         Sources/Vorssaint/Services/Notch/NotchDisplayProfiles.swift
         Sources/Vorssaint/Services/Notch/NotchAppearance.swift
         Sources/Vorssaint/Services/Audio/SpectrumAnalyzer.swift
+        Sources/Vorssaint/Services/Audio/AudioMonitorSupport.swift
         Sources/Vorssaint/Core/NotchStrings.swift
         Sources/Vorssaint/Core/NotchTourStrings.swift
         Sources/Vorssaint/Core/NotchEditorStrings.swift
@@ -370,6 +371,7 @@ if (( TEST )); then
         Sources/Vorssaint/Core/RecorderStrings.swift
         Sources/Vorssaint/Core/RecorderShareStrings.swift
         Sources/Vorssaint/Core/CameraPreviewStrings.swift
+        Sources/Vorssaint/Core/AudioMonitorStrings.swift
         Sources/Vorssaint/Core/WallpaperStrings.swift
         Sources/Vorssaint/Services/Wallpaper/WallpaperSupport.swift
         Sources/Vorssaint/Core/ScratchpadStrings.swift

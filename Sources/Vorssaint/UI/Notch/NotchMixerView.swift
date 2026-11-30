@@ -335,6 +335,7 @@ private struct NotchMixerOptions: View {
                         message(l10n.s.mixerSystemOutputNoDevices, systemImage: "bell.slash")
                     }
                     microphone
+                    NotchMonitorControls(editingVolumeID: $editingVolumeID)
                 }
                 Divider().overlay(.white.opacity(0.12))
                 MixerOptionsControls()
@@ -415,6 +416,77 @@ private struct NotchMixerOptions: View {
             menu()
         }
         .frame(height: 22)
+    }
+
+    private func message(_ text: String, systemImage: String) -> some View {
+        Label(text, systemImage: systemImage)
+            .font(.system(size: 9.5))
+            .foregroundStyle(.secondary)
+            .lineLimit(2)
+            .fixedSize(horizontal: false, vertical: true)
+    }
+}
+
+/// Input monitoring in the island: the switch and its level. Which inputs
+/// go to which outputs is set in the panel's Channels & monitoring list;
+/// the island only turns that routing on and off.
+private struct NotchMonitorControls: View {
+    @Binding var editingVolumeID: String?
+    @ObservedObject private var monitor = AudioMonitorService.shared
+    @ObservedObject private var l10n = L10n.shared
+    private var s: AudioMonitorStrings { FeatureStrings.audioMonitor(l10n.language) }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 8) {
+                Image(systemName: monitor.isMonitoring ? "ear.fill" : "ear")
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundStyle(monitor.isMonitoring ? Color.accentColor : .secondary)
+                    .frame(width: 18)
+                    .accessibilityHidden(true)
+                Text(s.monitor).font(.system(size: 11)).foregroundStyle(.secondary).lineLimit(1)
+                Spacer(minLength: 4)
+                if let device = monitor.selectedDevice {
+                    Text(device.name).font(.system(size: 10)).foregroundStyle(.tertiary)
+                        .lineLimit(1).truncationMode(.middle)
+                }
+                Toggle(s.monitor, isOn: Binding(get: { monitor.isMonitoring },
+                                                set: { monitor.setMonitoring($0) }))
+                    .labelsHidden()
+                    .toggleStyle(.switch)
+                    .controlSize(.mini)
+                    .disabled(monitor.selectedDevice?.canMonitor != true)
+            }
+            .frame(height: 22)
+
+            if monitor.selectedDevice?.canMonitor == true {
+                HStack(spacing: 8) {
+                    Image(systemName: "speaker.wave.1.fill")
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundStyle(.secondary)
+                        .frame(width: 18)
+                        .accessibilityHidden(true)
+                    NotchLevelSlider(value: Binding(get: { monitor.gain }, set: { monitor.setGain($0) }),
+                                     label: s.level)
+                        .frame(height: 22)
+                    NotchEditablePercent(percent: Int((monitor.gain * 100).rounded()), maximum: 100,
+                                         editorID: "notch-monitor-level", editingID: $editingVolumeID,
+                                         label: s.level) {
+                        monitor.setGain($0)
+                    }
+                }
+                .frame(height: 22)
+            }
+
+            if monitor.microphoneDenied {
+                message(s.microphoneDenied, systemImage: "mic.badge.xmark")
+            } else if let error = monitor.lastError {
+                message(String(format: s.errorFormat, error), systemImage: "exclamationmark.triangle")
+            } else if monitor.routes.isEmpty {
+                message(s.islandHint, systemImage: "info.circle")
+            }
+        }
+        .onAppear { monitor.start() }
     }
 
     private func message(_ text: String, systemImage: String) -> some View {

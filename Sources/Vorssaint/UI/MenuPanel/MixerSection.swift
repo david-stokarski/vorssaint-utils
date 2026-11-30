@@ -84,6 +84,9 @@ struct MixerSection: View {
             universalOutputPicker
             systemSoundOutputPicker
             microphonePicker
+            if !inNotch {
+                AudioMonitorDisclosure()
+            }
             if let outputSwitchError = mixer.outputSwitchError {
                 inputMessage(String(format: l10n.s.mixerSystemOutputErrorFormat, outputSwitchError),
                              systemImage: "exclamationmark.triangle")
